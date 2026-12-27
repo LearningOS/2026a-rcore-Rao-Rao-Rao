@@ -4,7 +4,7 @@
 //!
 //! `UPSafeCell<OSInodeInner>` -> `OSInode`: for static `ROOT_INODE`,we
 //! need to wrap `OSInodeInner` into `UPSafeCell`
-use super::File;
+use super::{File, Stat, StatMode};
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -101,6 +101,17 @@ impl OpenFlags {
     }
 }
 
+/// Create a hard link to an existing file
+pub fn link_file(old_name: &str, new_name: &str) -> Option<()> {
+    let old = ROOT_INODE.find(old_name)?;
+    ROOT_INODE.link(new_name, old.get_inode_id())
+}
+
+/// Remove a hard link to a file
+pub fn unlink_file(name: &str) -> Option<()> {
+    ROOT_INODE.unlink(name)
+}
+
 /// Open a file
 pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     let (readable, writable) = flags.read_write();
@@ -155,5 +166,21 @@ impl File for OSInode {
             total_write_size += write_size;
         }
         total_write_size
+    }
+    fn stat(&self) -> Option<Stat> {
+        let inner = self.inner.exclusive_access();
+        let inode = &inner.inode;
+        let mode = if inode.is_dir() {
+            StatMode::DIR
+        } else {
+            StatMode::FILE
+        };
+        Some(Stat {
+            dev: 0,
+            ino: inode.get_inode_id() as u64,
+            mode,
+            nlink: inode.get_nlink(),
+            pad: [0; 7],
+        })
     }
 }

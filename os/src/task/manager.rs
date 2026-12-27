@@ -4,26 +4,46 @@ use crate::sync::UPSafeCell;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use lazy_static::*;
-///A array of `TaskControlBlock` that is thread-safe
+const BIG_STRIDE: usize = 1 << 20;
+
+/// Stride scheduler ready queue.
 pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
 }
 
-/// A simple FIFO scheduler.
 impl TaskManager {
-    ///Creat an empty TaskManager
+    /// Create an empty ready queue.
     pub fn new() -> Self {
         Self {
             ready_queue: VecDeque::new(),
         }
     }
-    /// Add process back to ready queue
+    /// Add a task back to the ready queue.
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
+        if let Some(min_stride) = self
+            .ready_queue
+            .iter()
+            .map(|t| t.inner_exclusive_access().stride)
+            .min()
+        {
+            task.inner_exclusive_access().stride = min_stride;
+        }
         self.ready_queue.push_back(task);
     }
-    /// Take a process out of the ready queue
+    /// Pick the task with the smallest stride and advance its stride.
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.ready_queue.pop_front()
+        let idx = self
+            .ready_queue
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, t)| t.inner_exclusive_access().stride)?
+            .0;
+        let task = self.ready_queue.remove(idx).unwrap();
+        let mut inner = task.inner_exclusive_access();
+        let step = (BIG_STRIDE / inner.priority.max(1)).max(1);
+        inner.stride = inner.stride.saturating_add(step);
+        drop(inner);
+        Some(task)
     }
 }
 
