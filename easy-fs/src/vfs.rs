@@ -163,10 +163,13 @@ impl Inode {
     /// Write data to current inode
     pub fn write_at(&self, offset: usize, buf: &[u8]) -> usize {
         let mut fs = self.fs.lock();
-        self.modify_disk_inode(|disk_inode| {
+        let size = self.modify_disk_inode(|disk_inode| {
             self.increase_size((offset + buf.len()) as u32, disk_inode, &mut fs);
             disk_inode.write_at(offset, buf, &self.block_device)
-        })
+        });
+        #[cfg(not(target_arch = "riscv64"))]
+        block_cache_sync_all();
+        size
     }
     /// Clear the data in current inode
     pub fn clear(&self) {
