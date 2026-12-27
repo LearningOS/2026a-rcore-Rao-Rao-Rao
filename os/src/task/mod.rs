@@ -14,7 +14,9 @@ mod switch;
 #[allow(clippy::module_inception)]
 mod task;
 
+use crate::config::MAX_SYSCALL_NUM;
 use crate::loader::{get_app_data, get_num_app};
+use crate::mm::MapPermission;
 use crate::sync::UPSafeCell;
 use crate::trap::TrapContext;
 use alloc::vec::Vec;
@@ -133,6 +135,44 @@ impl TaskManager {
         inner.tasks[cur].change_program_brk(size)
     }
 
+    /// Record one syscall invocation for the current task.
+    fn record_syscall(&self, syscall_id: usize) {
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        if syscall_id < MAX_SYSCALL_NUM {
+            inner.tasks[cur].syscall_count[syscall_id] += 1;
+        }
+    }
+
+    /// Get the syscall count of the current task.
+    fn get_syscall_count(&self, syscall_id: usize) -> isize {
+        let inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        if syscall_id < MAX_SYSCALL_NUM {
+            inner.tasks[cur].syscall_count[syscall_id] as isize
+        } else {
+            -1
+        }
+    }
+
+    /// Map a framed virtual memory range for the current task.
+    fn mmap(&self, start: usize, end: usize, permission: MapPermission) -> bool {
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        inner.tasks[cur]
+            .memory_set
+            .insert_mmap_area(start.into(), end.into(), permission)
+    }
+
+    /// Unmap a virtual memory range for the current task.
+    fn munmap(&self, start: usize, end: usize) {
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        inner.tasks[cur]
+            .memory_set
+            .remove_mmap_area(start.into(), end.into());
+    }
+
     /// Switch current `Running` task to the task we have found,
     /// or there is no `Ready` task and we can exit with all applications completed
     fn run_next_task(&self) {
@@ -201,4 +241,24 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
 /// Change the current 'Running' task's program break
 pub fn change_program_brk(size: i32) -> Option<usize> {
     TASK_MANAGER.change_current_program_brk(size)
+}
+
+/// Record one syscall invocation for the current task.
+pub fn record_syscall(syscall_id: usize) {
+    TASK_MANAGER.record_syscall(syscall_id)
+}
+
+/// Get the syscall count of the current task.
+pub fn get_syscall_count(syscall_id: usize) -> isize {
+    TASK_MANAGER.get_syscall_count(syscall_id)
+}
+
+/// Map a framed virtual memory range for the current task.
+pub fn mmap(start: usize, end: usize, permission: MapPermission) -> bool {
+    TASK_MANAGER.mmap(start, end, permission)
+}
+
+/// Unmap a virtual memory range for the current task.
+pub fn munmap(start: usize, end: usize) {
+    TASK_MANAGER.munmap(start, end)
 }
