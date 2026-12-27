@@ -101,3 +101,18 @@ pub fn init_app_cx(app_id: usize) -> usize {
         USER_STACK[app_id].get_sp(),
     ))
 }
+
+/// Check whether `[addr, addr + len)` lies in app `app_id`'s code or user stack
+pub fn is_user_addr(app_id: usize, addr: usize, len: usize) -> bool {
+    if app_id >= MAX_APP_NUM {
+        return false;
+    }
+    let end = match addr.checked_add(len) {
+        Some(end) => end,
+        None => return false,
+    };
+    let base_i = get_base_i(app_id);
+    let stack_base = USER_STACK[app_id].data.as_ptr() as usize;
+    (addr >= base_i && end <= base_i + APP_SIZE_LIMIT)
+        || (addr >= stack_base && end <= stack_base + USER_STACK_SIZE)
+}
