@@ -293,6 +293,75 @@ impl MemorySet {
             false
         }
     }
+
+    /// Map a new framed area if it does not overlap any existing area.
+    pub fn insert_mmap_area(
+        &mut self,
+        start_va: VirtAddr,
+        end_va: VirtAddr,
+        permission: MapPermission,
+    ) -> bool {
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        if start_vpn >= end_vpn {
+            return false;
+        }
+        if self.areas.iter().any(|area| {
+            let a_start = area.vpn_range.get_start();
+            let a_end = area.vpn_range.get_end();
+            a_start < end_vpn && start_vpn < a_end
+        }) {
+            return false;
+        }
+        self.push(
+            MapArea::new(start_va, end_va, MapType::Framed, permission),
+            None,
+        );
+        true
+    }
+
+    /// Unmap `[start_va, end_va)` and split surrounding areas.
+    pub fn remove_mmap_area(&mut self, start_va: VirtAddr, end_va: VirtAddr) {
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        let mut new_areas = Vec::new();
+        for mut area in core::mem::take(&mut self.areas) {
+            let a_start = area.vpn_range.get_start();
+            let a_end = area.vpn_range.get_end();
+            if a_end <= start_vpn || a_start >= end_vpn {
+                new_areas.push(area);
+                continue;
+            }
+            let lo = a_start.max(start_vpn);
+            let hi = a_end.min(end_vpn);
+            for vpn in VPNRange::new(lo, hi) {
+                area.unmap_one(&mut self.page_table, vpn);
+            }
+            if a_start < lo {
+                let mut left =
+                    MapArea::new(a_start.into(), lo.into(), area.map_type, area.map_perm);
+                for vpn in VPNRange::new(a_start, lo) {
+                    if let Some(frame) = area.data_frames.remove(&vpn) {
+                        left.data_frames.insert(vpn, frame);
+                    }
+                }
+                left.vpn_range = VPNRange::new(a_start, lo);
+                new_areas.push(left);
+            }
+            if hi < a_end {
+                let mut right =
+                    MapArea::new(hi.into(), a_end.into(), area.map_type, area.map_perm);
+                for vpn in VPNRange::new(hi, a_end) {
+                    if let Some(frame) = area.data_frames.remove(&vpn) {
+                        right.data_frames.insert(vpn, frame);
+                    }
+                }
+                right.vpn_range = VPNRange::new(hi, a_end);
+                new_areas.push(right);
+            }
+        }
+        self.areas = new_areas;
+    }
 }
 
 pub struct MapArea {

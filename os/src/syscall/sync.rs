@@ -1,7 +1,37 @@
 use crate::sync::{Condvar, Mutex, MutexBlocking, MutexSpin, Semaphore};
 use crate::task::{block_current_and_run_next, current_process, current_task};
 use crate::timer::{add_timer, get_time_ms};
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
+
+fn current_tid() -> usize {
+    current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .res
+        .as_ref()
+        .unwrap()
+        .tid
+}
+
+fn has_cycle(edges: &[(usize, usize)], start: usize) -> bool {
+    let mut stack = Vec::new();
+    let mut visited = Vec::new();
+    stack.push(start);
+    while let Some(u) = stack.pop() {
+        for &(waiter, holder) in edges {
+            if waiter == u {
+                if holder == start {
+                    return true;
+                }
+                if !visited.contains(&holder) {
+                    visited.push(holder);
+                    stack.push(holder);
+                }
+            }
+        }
+    }
+    false
+}
 /// sleep syscall
 pub fn sys_sleep(ms: usize) -> isize {
     trace!(
@@ -71,10 +101,28 @@ pub fn sys_mutex_lock(mutex_id: usize) -> isize {
     let process = current_process();
     let process_inner = process.inner_exclusive_access();
     let mutex = Arc::clone(process_inner.mutex_list[mutex_id].as_ref().unwrap());
+    let deadlock = if process_inner.deadlock_detect {
+        let tid = current_tid();
+        let mut edges = Vec::new();
+        for m in process_inner.mutex_list.iter().flatten() {
+            edges.extend(m.wait_edges());
+        }
+        for s in process_inner.semaphore_list.iter().flatten() {
+            edges.extend(s.wait_edges());
+        }
+        for holder in mutex.holder_tids() {
+            edges.push((tid, holder));
+        }
+        has_cycle(&edges, tid)
+    } else {
+        false
+    };
     drop(process_inner);
     drop(process);
-    mutex.lock();
-    0
+    if deadlock {
+        return -0xdead;
+    }
+    mutex.lock()
 }
 /// mutex unlock syscall
 pub fn sys_mutex_unlock(mutex_id: usize) -> isize {
@@ -165,9 +213,27 @@ pub fn sys_semaphore_down(sem_id: usize) -> isize {
     let process = current_process();
     let process_inner = process.inner_exclusive_access();
     let sem = Arc::clone(process_inner.semaphore_list[sem_id].as_ref().unwrap());
+    let deadlock = if process_inner.deadlock_detect && sem.available() <= 0 {
+        let tid = current_tid();
+        let mut edges = Vec::new();
+        for m in process_inner.mutex_list.iter().flatten() {
+            edges.extend(m.wait_edges());
+        }
+        for s in process_inner.semaphore_list.iter().flatten() {
+            edges.extend(s.wait_edges());
+        }
+        for holder in sem.holder_tids() {
+            edges.push((tid, holder));
+        }
+        has_cycle(&edges, tid)
+    } else {
+        false
+    };
     drop(process_inner);
-    sem.down();
-    0
+    if deadlock {
+        return -0xdead;
+    }
+    sem.down()
 }
 /// condvar create syscall
 pub fn sys_condvar_create() -> isize {
@@ -242,10 +308,9 @@ pub fn sys_condvar_wait(condvar_id: usize, mutex_id: usize) -> isize {
     condvar.wait(mutex);
     0
 }
-/// enable deadlock detection syscall
-///
-/// YOUR JOB: Implement deadlock detection, but might not all in this syscall
-pub fn sys_enable_deadlock_detect(_enabled: usize) -> isize {
-    trace!("kernel: sys_enable_deadlock_detect NOT IMPLEMENTED");
-    -1
+/// Enable or disable deadlock detection
+pub fn sys_enable_deadlock_detect(enabled: usize) -> isize {
+    let process = current_process();
+    process.inner_exclusive_access().deadlock_detect = enabled != 0;
+    0
 }

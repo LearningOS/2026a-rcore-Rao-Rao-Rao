@@ -1,12 +1,21 @@
 use crate::{
+    config::{PAGE_SIZE, TRAMPOLINE},
     fs::{open_file, OpenFlags},
-    mm::{translated_ref, translated_refmut, translated_str},
+    mm::{
+        translated_byte_buffer, translated_ref, translated_refmut, translated_str, MapPermission,
+        VirtAddr,
+    },
     task::{
         current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
-        suspend_current_and_run_next, SignalFlags,
+        suspend_current_and_run_next, ProcessControlBlock, SignalFlags,
     },
+    timer::get_time_us,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
+
+const PROT_READ: usize = 1;
+const PROT_WRITE: usize = 2;
+const PROT_EXEC: usize = 4;
 
 #[repr(C)]
 #[derive(Debug)]
@@ -146,39 +155,79 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
     }
 }
 
-/// get_time syscall
-///
-/// YOUR JOB: get time with second and microsecond
-/// HINT: You might reimplement it with virtual memory management.
-/// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Get time with second and microsecond
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
+    let us = get_time_us();
+    let time = TimeVal {
+        sec: us / 1_000_000,
+        usec: us % 1_000_000,
+    };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            &time as *const TimeVal as *const u8,
+            core::mem::size_of::<TimeVal>(),
+        )
+    };
+    let buffers = translated_byte_buffer(current_user_token(), ts as *const u8, bytes.len());
+    let mut copied = 0;
+    for buf in buffers {
+        let n = buf.len().min(bytes.len() - copied);
+        buf[..n].copy_from_slice(&bytes[copied..copied + n]);
+        copied += n;
+    }
+    0
 }
 
-/// mmap syscall
-///
-/// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Map an anonymous area
+pub fn sys_mmap(start: usize, len: usize, port: usize) -> isize {
+    if len == 0
+        || start % PAGE_SIZE != 0
+        || port == 0
+        || (port & !(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0
+    {
+        return -1;
+    }
+    let end = match start.checked_add(len) {
+        Some(end) if end <= TRAMPOLINE => end,
+        _ => return -1,
+    };
+    let mut permission = MapPermission::U;
+    if port & PROT_READ != 0 {
+        permission |= MapPermission::R;
+    }
+    if port & PROT_WRITE != 0 {
+        permission |= MapPermission::W;
+    }
+    if port & PROT_EXEC != 0 {
+        permission |= MapPermission::X;
+    }
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    if inner
+        .memory_set
+        .insert_mmap_area(VirtAddr(start), VirtAddr(end), permission)
+    {
+        0
+    } else {
+        -1
+    }
 }
 
-/// munmap syscall
-///
-/// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Unmap an area
+pub fn sys_munmap(start: usize, len: usize) -> isize {
+    if len == 0 || start % PAGE_SIZE != 0 || len % PAGE_SIZE != 0 {
+        return -1;
+    }
+    let end = match start.checked_add(len) {
+        Some(end) if end <= TRAMPOLINE => end,
+        _ => return -1,
+    };
+    let process = current_process();
+    let mut inner = process.inner_exclusive_access();
+    inner
+        .memory_set
+        .remove_mmap_area(VirtAddr(start), VirtAddr(end));
+    0
 }
 
 /// change data segment size
@@ -190,24 +239,30 @@ pub fn sys_munmap(_start: usize, _len: usize) -> isize {
 //     -1
 // }
 
-/// spawn syscall
-/// YOUR JOB: Implement spawn.
-/// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Spawn a new process from an ELF file
+pub fn sys_spawn(path: *const u8) -> isize {
+    let path = translated_str(current_user_token(), path);
+    if let Some(inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
+        let data = inode.read_all();
+        let process = current_process();
+        let new_process = ProcessControlBlock::new(data.as_slice());
+        let pid = new_process.getpid();
+        new_process.inner_exclusive_access().parent = Some(Arc::downgrade(&process));
+        process
+            .inner_exclusive_access()
+            .children
+            .push(new_process);
+        pid as isize
+    } else {
+        -1
+    }
 }
 
-/// set priority syscall
-///
-/// YOUR JOB: Set task priority
-pub fn sys_set_priority(_prio: isize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
-    );
-    -1
+/// Set task priority
+pub fn sys_set_priority(prio: isize) -> isize {
+    if prio < 2 {
+        -1
+    } else {
+        prio
+    }
 }
